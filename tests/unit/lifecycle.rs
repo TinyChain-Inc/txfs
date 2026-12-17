@@ -1309,7 +1309,7 @@ async fn rollback_protects_retained_children_and_unrelated_versions() -> Result<
         let root =
             Cache::<Data>::new(4096, Some(1), 0, Duration::from_secs(3)).load(path.0.clone())?;
 
-        let dir = Dir::<u64, Data>::load(root.clone()).await?;
+        let dir = Dir::<u64, Data>::load_owned(root.clone()).await?;
         let stable = dir.create_dir(1, "stable".parse()?).await?;
         stable.sync_all().await?;
         let historical = dir
@@ -1317,7 +1317,10 @@ async fn rollback_protects_retained_children_and_unrelated_versions() -> Result<
             .await?;
 
         dir.commit(1).await?;
-        dir.create_dir(2, "discarded".parse()?).await?;
+        let discarded = dir.create_dir(2, "discarded".parse()?).await?;
+        discarded.write().await.create_dir("unfinished".into())?;
+        discarded.sync_all().await?;
+        dir.delete(2, "discarded".parse()?).await?;
         dir.create_file(2, "temporary".parse()?, Data(vec![2]))
             .await?;
 
@@ -1334,6 +1337,7 @@ async fn rollback_protects_retained_children_and_unrelated_versions() -> Result<
         }
 
         let versions = root.read().await.get_dir(crate::VERSIONS).unwrap().clone();
+        assert!(!root.read().await.contains("discarded"));
         assert!(!versions.read().await.contains("temporary"));
         let retained = versions.read().await.get_dir("history").unwrap().clone();
         assert!(retained.read().await.contains("1"));
@@ -1349,11 +1353,33 @@ async fn rollback_protects_retained_children_and_unrelated_versions() -> Result<
         assert!(dir.contains(3, &"stable".parse()?).await?);
         assert!(dir.contains(3, &"newer".parse()?).await?);
         dir.finalize(3).await?;
-        root.sync_all().await?;
+
+        let abandoned = dir.create_dir(4, "discarded".parse()?).await?;
+        abandoned.write().await.create_dir("unfinished".into())?;
+        abandoned.sync_all().await?;
+        let later = dir.create_dir(5, "later".parse()?).await?;
+        later.sync_all().await?;
+        dir.finalize(4).await?;
+        assert!(!root.read().await.contains("discarded"));
+        assert!(root.read().await.contains("later"));
+        dir.rollback(5).await?;
+
+        // Older history references the deleted owner, not its replacement.
+        let name = "reused".parse::<crate::Id>()?;
+        dir.create_dir(6, name.clone()).await?.sync_all().await?;
+        dir.commit(6).await?;
+        dir.delete(7, name.clone()).await?;
+        dir.commit(7).await?;
+        let replacement = dir.create_dir(8, name.clone()).await?;
+        replacement.write().await.create_dir("unfinished".into())?;
+        replacement.sync_all().await?;
+        dir.rollback(8).await?;
+        assert!(!root.read().await.contains(name.as_str()));
     }
 
     let root = Cache::<Data>::new(4096, Some(1), 0, Duration::from_secs(3)).load(path.0.clone())?;
     let dir = Dir::<u64, Data>::load(root).await?;
+    assert!(!dir.contains(8, &"reused".parse()?).await?);
     assert!(!dir.contains(4, &"temporary".parse()?).await?);
     assert!(!dir.contains(4, &"discarded".parse()?).await?);
     assert!(dir.contains(4, &"stable".parse()?).await?);

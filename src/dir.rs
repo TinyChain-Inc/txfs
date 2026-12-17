@@ -131,6 +131,7 @@ impl<TxnId, FE> Deref for EntryRead<TxnId, FE> {
 /// }
 /// ```
 pub struct Dir<TxnId, FE> {
+    owns_children: bool,
     pub(super) canon: DirLock<FE>,
     pub(super) versions: DirLock<FE>,
     pub(super) entries: TxnMapLock<TxnId, Id, Entry<TxnId, FE>>,
@@ -139,6 +140,7 @@ pub struct Dir<TxnId, FE> {
 impl<TxnId, FE> Clone for Dir<TxnId, FE> {
     fn clone(&self) -> Self {
         Self {
+            owns_children: self.owns_children,
             canon: self.canon.clone(),
             versions: self.versions.clone(),
             entries: self.entries.clone(),
@@ -176,6 +178,17 @@ where
     TxnId: Hash + Ord + Copy + fmt::Display + fmt::Debug + Send + Sync + 'static,
     FE: FileSave + GetSize + Clone,
 {
+    /// Load a directory with exclusive responsibility for its child subtrees.
+    ///
+    /// Once recipients are quiescent, rollback and finalization may remove
+    /// unpublished children with native contents. A retained version always
+    /// protects its child. Use [Self::load] for independently owned children.
+    pub async fn load_owned(canon: DirLock<FE>) -> Result<Self> {
+        let mut dir = Self::load(canon).await?;
+        dir.owns_children = true;
+        Ok(dir)
+    }
+
     /// Load immediate membership and file versions from a [`DirLock`].
     /// Child contents are left untouched for their owners to load and validate.
     pub async fn load(canon: DirLock<FE>) -> Result<Self> {
@@ -224,6 +237,7 @@ where
         Ok(Self {
             canon,
             versions,
+            owns_children: false,
             entries: TxnMapLock::from_committed(contents),
         })
     }
@@ -695,7 +709,7 @@ where
 
     /// Roll back immediate file versions and membership at `txn_id`.
     /// Reclaim unused workspaces and cleaned children without advancing the cutoff.
-    /// Nonempty, unprotected children return `DirectoryNotEmpty`; their recipient
+    /// With [Self::load], nonempty, unprotected children return `DirectoryNotEmpty`; their recipient
     /// must finish cleanup. Logical rollback may already have completed on error.
     pub async fn rollback(&self, txn_id: TxnId) -> Result<()> {
         let txn_name = stage_name(txn_id)?;
@@ -707,12 +721,20 @@ where
         let mut versions = self.versions.write().await;
         self.entries.check_commit(txn_id)?;
         self.entries.rollback(&txn_id)?;
-        drop(admission);
-
         let mut protected = HashSet::new();
-        self.entries.inspect_versions(txn_id, |_, name, _| {
-            protected.insert(name.clone());
-        })?;
+        self.entries
+            .inspect_versions(txn_id, |version, name, entry| {
+                // Admission resolved all predecessors. Replay the baseline and
+                // committed changes in order so a deletion retires the old
+                // owner. Protect every later change, even create-then-delete.
+                if entry.is_none() && version.is_some_and(|id| id < txn_id) {
+                    protected.remove(name);
+                } else {
+                    protected.insert(name.clone());
+                }
+            })?;
+
+        drop(admission);
 
         // Includes stages whose names disappeared from pending membership.
         let limit = self.canon.read().await.max_file_handles();
@@ -765,33 +787,7 @@ where
         sync_cleanup(&mut versions).await?;
 
         let mut canon = self.canon.write().await;
-        let mut remove_dirs = Vec::new();
-        for (name, entry) in canon.iter() {
-            if name == VERSIONS || protected.contains(name.as_str()) {
-                continue;
-            }
-
-            if let freqfs::DirEntry::Dir(dir) = entry {
-                if !cleaned_child(dir).await? {
-                    return Err(io::Error::new(
-                        io::ErrorKind::DirectoryNotEmpty,
-                        format!("recipient must clean rolled-back directory {name}"),
-                    )
-                    .into());
-                }
-
-                remove_dirs.push(name.clone());
-            }
-        }
-
-        for name in &remove_dirs {
-            canon.delete(name).await;
-        }
-
-        // A prior failed or cancelled pass may have left deletion obligations.
-        sync_cleanup(&mut canon).await?;
-
-        Ok(())
+        self.cleanup_children(&mut canon, protected, true).await
     }
 
     /// Finalize immediate file versions and membership through `txn_id`.
@@ -881,6 +877,15 @@ where
         // Historical owners may finish cleanup after parent removal.
         sync_cleanup(&mut versions).await?;
 
+        self.cleanup_children(&mut canon, protected, false).await
+    }
+
+    async fn cleanup_children(
+        &self,
+        canon: &mut freqfs::Dir<FE>,
+        protected: HashSet<Id>,
+        rollback: bool,
+    ) -> Result<()> {
         let mut remove_dirs = Vec::new();
         for (name, entry) in canon.iter() {
             if name == VERSIONS || protected.contains(name.as_str()) {
@@ -888,8 +893,14 @@ where
             }
 
             if let freqfs::DirEntry::Dir(dir) = entry {
-                if cleaned_child(dir).await? {
+                if self.owns_children || cleaned_child(dir).await? {
                     remove_dirs.push(name.clone());
+                } else if rollback {
+                    return Err(io::Error::new(
+                        io::ErrorKind::DirectoryNotEmpty,
+                        format!("recipient must clean rolled-back directory {name}"),
+                    )
+                    .into());
                 }
             }
         }
@@ -899,9 +910,7 @@ where
         }
 
         // A prior failed or cancelled pass may have left deletion obligations.
-        sync_cleanup(&mut canon).await?;
-
-        Ok(())
+        sync_cleanup(canon).await
     }
 }
 

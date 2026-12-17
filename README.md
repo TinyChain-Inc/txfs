@@ -77,23 +77,29 @@ or reapply removals to newer entries.
 
 Rollback removes the transaction's changes from the same history, then removes
 only its exact stages, including create-then-delete orphans. It reclaims empty
-per-file workspaces and unused, fully cleaned child directories, preserving every
-name still referenced by retained history. The finalized cutoff does not advance.
-With no other unresolved work, successful rollback permits reopening without
-finalization. Nonempty, unprotected children return `Error::IO` with
+per-file workspaces and unused, fully cleaned child directories. A committed
+deletion ends the previous owner's claim on a reused name. The finalized cutoff
+does not advance. With no other unresolved work, successful rollback permits
+reopening without finalization. With `Dir::load`, nonempty, unprotected
+children return `Error::IO` with
 `DirectoryNotEmpty`; their recipients must clean their contents before parent
 cleanup can finish. Malformed child metadata remains a corruption error. Logical
 rollback may already have completed when cleanup fails, so the caller must finish
 cleanup/recovery before reuse.
 
+Use `Dir::load_owned` when the parent owns every child subtree and can quiesce
+its recipients before cleanup. Rollback and finalization can then remove
+unpublished children even if they contain unfinished native data. Surviving
+membership and newer changes, including pending deletions, protect their names.
+Use `Dir::load` for independently owned children.
+
 Finalization advances history and removes stages through its cutoff. Newer
 membership and stages remain protected. Both cleanup paths reclaim empty per-file
 workspaces even when their names remain in membership: retained File handles
-resolve them through the directory and later creation can recreate them. They
-share the same check for fully cleaned children. Finalization leaves nonempty
-delegated child contents to their owners. Cleanup never republishes a subtree
-removed by its parent. Pending native deletion obligations are synchronized even
-when a later cleanup pass selects no new entries.
+resolve them through the directory and later creation can recreate them. With
+`Dir::load`, finalization leaves nonempty children to their owners. Cleanup never
+republishes a subtree removed by its parent. Pending native deletion obligations
+are synchronized even when a later cleanup pass selects no new entries.
 
 Native publication and stage-cleanup work is admitted lazily, bounded by the
 native directory's `max_file_handles()`. The first completed error drops remaining
